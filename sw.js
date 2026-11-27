@@ -1,6 +1,10 @@
 // Caches the app shell and Firebase SDK files so Travel Hub opens with no signal.
 // Trip data itself is cached separately by Firestore's offline persistence.
-const CACHE = "travel-hub-v7";
+//
+// Our own files (html, js, css) are fetched from the network first so an update on GitHub shows up
+// right away. The saved copy is only used when you're offline. The Firebase SDK files rarely change,
+// so those come from the saved copy first.
+const CACHE = "travel-hub-v8";
 const SHELL = [
   "./",
   "./index.html",
@@ -15,7 +19,10 @@ const SHELL = [
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches.open(CACHE).then((cache) => Promise.all(SHELL.map((u) => cache.add(u).catch(() => {}))))
+    caches.open(CACHE).then((cache) =>
+      // cache: "reload" skips the browser's own HTTP cache so we never save a stale copy.
+      Promise.all(SHELL.map((u) => cache.add(new Request(u, { cache: "reload" })).catch(() => {})))
+    )
   );
   self.skipWaiting();
 });
@@ -35,21 +42,36 @@ self.addEventListener("fetch", (event) => {
   const sdk = url.origin === "https://www.gstatic.com" && url.pathname.startsWith("/firebasejs/");
   if (!sameOrigin && !sdk) return; // Firestore and Auth traffic is never touched here.
 
-  event.respondWith(
-    caches.open(CACHE).then(async (cache) => {
-      const cached = await cache.match(req, { ignoreSearch: sameOrigin });
-      const network = fetch(req).then((res) => {
+  if (sdk) {
+    // Cache first: these files are versioned in their URL and never change.
+    event.respondWith(
+      caches.open(CACHE).then(async (cache) => {
+        const hit = await cache.match(req);
+        if (hit) return hit;
+        const res = await fetch(req);
         if (res && res.ok) cache.put(req, res.clone());
         return res;
-      }).catch(() => null);
-      if (cached) { network.catch(() => {}); return cached; }
-      const res = await network;
-      if (res) return res;
-      if (req.mode === "navigate") {
-        const shell = await cache.match("./index.html");
-        if (shell) return shell;
+      })
+    );
+    return;
+  }
+
+  // Our own files: network first (revalidated, never from the HTTP cache), saved copy as the offline fallback.
+  event.respondWith(
+    caches.open(CACHE).then(async (cache) => {
+      try {
+        const res = await fetch(req, { cache: "no-cache" });
+        if (res && res.ok) cache.put(req, res.clone());
+        return res;
+      } catch {
+        const hit = await cache.match(req, { ignoreSearch: true });
+        if (hit) return hit;
+        if (req.mode === "navigate") {
+          const shell = await cache.match("./index.html");
+          if (shell) return shell;
+        }
+        return new Response("Offline", { status: 503, statusText: "Offline" });
       }
-      return new Response("Offline", { status: 503, statusText: "Offline" });
     })
   );
 });
