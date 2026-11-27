@@ -1,0 +1,88 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Everyone must be signed in with a verified Google email.
+    function signedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function tripData(tripId) {
+      return get(/databases/$(database)/documents/trips/$(tripId)).data;
+    }
+
+    // Access is decided by the owner's uid and the emails stored on the trip.
+    function ownsTrip(t) {
+      return t.ownerUid == request.auth.uid;
+    }
+    function editsTrip(t) {
+      return ownsTrip(t) || (request.auth.token.email in t.editors);
+    }
+    function viewsTrip(t) {
+      return editsTrip(t) || (request.auth.token.email in t.viewers);
+    }
+
+    function validTitle(d) {
+      return d.title is string && d.title.size() > 0 && d.title.size() <= 200;
+    }
+
+    match /trips/{tripId} {
+
+      allow read: if signedIn() && viewsTrip(resource.data);
+
+      // A new trip always starts with just the creator as owner.
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(
+             ['title', 'startDate', 'endDate', 'travelers', 'ownerUid', 'ownerEmail', 'editors', 'viewers', 'createdAt'])
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.ownerEmail == request.auth.token.email
+        && request.resource.data.editors is list && request.resource.data.editors.size() == 0
+        && request.resource.data.viewers is list && request.resource.data.viewers.size() == 0
+        && validTitle(request.resource.data);
+
+      allow update: if signedIn() && (
+        // Owner: can change anything except who the owner is, including invites.
+        (ownsTrip(resource.data)
+          && request.resource.data.keys().hasOnly(
+               ['title', 'startDate', 'endDate', 'travelers', 'ownerUid', 'ownerEmail', 'editors', 'viewers', 'createdAt'])
+          && request.resource.data.ownerUid == resource.data.ownerUid
+          && request.resource.data.ownerEmail == resource.data.ownerEmail
+          && request.resource.data.editors is list && request.resource.data.editors.size() <= 30
+          && request.resource.data.viewers is list && request.resource.data.viewers.size() <= 30
+          && validTitle(request.resource.data))
+        ||
+        // Editors: trip details only. They cannot touch the invite lists.
+        (editsTrip(resource.data)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+               ['title', 'startDate', 'endDate', 'travelers'])
+          && validTitle(request.resource.data))
+      );
+
+      allow delete: if signedIn() && ownsTrip(resource.data);
+
+      // Bookings, plan items, restaurants, packing items, notes and so on.
+      match /items/{itemId} {
+        allow read: if signedIn() && viewsTrip(tripData(tripId));
+
+        allow create: if signedIn() && editsTrip(tripData(tripId))
+          && request.resource.data.type in ['booking', 'lodging', 'plan', 'idea', 'restaurant', 'packing', 'note']
+          && validTitle(request.resource.data);
+
+        allow update: if signedIn() && editsTrip(tripData(tripId))
+          && request.resource.data.type == resource.data.type
+          && validTitle(request.resource.data);
+
+        allow delete: if signedIn() && editsTrip(tripData(tripId));
+      }
+    }
+
+    // Each person's own settings (currently just their chosen theme). Private to that person.
+    match /users/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow create, update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['theme'])
+        && request.resource.data.theme in ['nature', 'beach', 'sunset', 'lake', 'heather', 'night'];
+      allow delete: if signedIn() && request.auth.uid == uid;
+    }
+  }
+}
