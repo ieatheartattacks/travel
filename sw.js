@@ -1,6 +1,6 @@
 // Caches the app shell and Firebase SDK files so Travel Hub opens with no signal.
 // Trip data itself is cached separately by Firestore's offline persistence.
-const CACHE = "travel-hub-v1";
+const CACHE = "travel-hub-v7";
 const SHELL = [
   "./",
   "./index.html",

@@ -159,3 +159,15 @@ textarea { min-height: 84px; resize: vertical; }
 .theme-opt .sub { font-size: 0.82rem; color: var(--muted); }
 .dots { display: flex; gap: 4px; flex: none; }
 .dots i { width: 22px; height: 22px; border-radius: 50%; border: 1px solid rgba(128,128,128,.35); display: block; }
+
+/* Flight form and cards */
+.pair { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.leg-box { border: 1px solid var(--line); border-radius: var(--radius); padding: 2px 12px 14px; margin-top: 14px; }
+.leg-box.single { border: 0; padding: 0; margin-top: 0; }
+.leg-title { display: flex; align-items: center; justify-content: space-between; font-size: 1rem; margin-top: 10px; }
+.leg-line { margin-top: 8px; }
+.card .meta.layover { color: var(--brand); font-weight: 600; margin: 8px 0 0; }
+
+.card a.addr { color: var(--brand); text-decoration: underline; text-underline-offset: 2px; overflow-wrap: anywhere; }
+
+.card.derived { border-left: 4px solid var(--brand); }
