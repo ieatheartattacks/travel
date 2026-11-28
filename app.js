@@ -7,7 +7,7 @@ import {
 import {
   initializeFirestore, persistentLocalCache, persistentMultipleTabManager,
   collection, doc, setDoc, addDoc, updateDoc, deleteDoc, onSnapshot, query, where,
-  getDocs, writeBatch, arrayUnion, arrayRemove
+  getDocs, getDoc, writeBatch, arrayUnion, arrayRemove, deleteField
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 
 /* ---------- helpers ---------- */
@@ -89,7 +89,9 @@ syncOnline();
 const S = {
   user: null, email: "", trips: new Map(), tripsUnsubs: [],
   tripId: null, trip: null, items: [], tripUnsubs: [], tripError: null, tab: "overview",
-  theme: "nature", themeUnsub: null
+  theme: "nature", themeUnsub: null, defaultTheme: "nature",
+  prefs: new Map(), prefsLoaded: false, prefsUnsub: null, showArchived: false,
+  packing: [], comments: [], todoTouched: false
 };
 
 
@@ -127,35 +129,81 @@ function applyTheme(id) {
   if (meta) meta.setAttribute("content", t.v.bg);
   S.theme = t.id;
 }
+const THEME_IDS = THEMES.map((x) => x.id);
+const prefRef = (tripId) => doc(db, "users", S.user.uid, "trips", tripId);
+function tripPref(id) { return (id && S.prefs.get(id)) || {}; }
+function tripTheme(id) {
+  if (!id || !S.user) return null;
+  const t = S.prefsLoaded ? tripPref(id).theme : lsGet("th-" + S.user.uid + "-" + id);
+  return THEME_IDS.includes(t) ? t : null;
+}
+// The color you see is your pick for this trip, or your default when you haven't picked one.
+function refreshTheme() { applyTheme(tripTheme(S.tripId) || S.defaultTheme); syncThemeSheet(); }
+function savePref(tripId, patch) {
+  const cur = tripPref(tripId);
+  const next = { theme: THEME_IDS.includes(cur.theme) ? cur.theme : "", archived: !!cur.archived, ...patch };
+  S.prefs.set(tripId, next);
+  lsSet("th-" + S.user.uid + "-" + tripId, next.theme);
+  setDoc(prefRef(tripId), next).catch(() => {});
+}
 function chooseTheme(id) {
+  if (S.tripId && S.user) {
+    savePref(S.tripId, { theme: id === "default" ? "" : id });
+    refreshTheme();
+    return;
+  }
+  S.defaultTheme = id;
   applyTheme(id);
-  lsSet("th-last", S.theme);
+  lsSet("th-last", id);
   if (S.user) {
-    lsSet("th-" + S.user.uid, S.theme);
-    setDoc(doc(db, "users", S.user.uid), { theme: S.theme }).catch(() => {});
+    lsSet("th-" + S.user.uid, id);
+    setDoc(doc(db, "users", S.user.uid), { theme: id }).catch(() => {});
   }
 }
 function startThemeSync() {
   if (S.themeUnsub) S.themeUnsub();
   const cached = lsGet("th-" + S.user.uid);
-  if (cached) applyTheme(cached);
+  S.defaultTheme = THEME_IDS.includes(cached) ? cached : "nature";
+  refreshTheme();
   S.themeUnsub = onSnapshot(doc(db, "users", S.user.uid), (snap) => {
     const th = snap.exists() ? snap.data().theme : null;
-    if (th && THEMES.some((x) => x.id === th) && th !== S.theme) {
-      applyTheme(th); lsSet("th-" + S.user.uid, th); lsSet("th-last", th);
-      syncThemeSheet();
+    if (th && THEME_IDS.includes(th) && th !== S.defaultTheme) {
+      S.defaultTheme = th; lsSet("th-" + S.user.uid, th); lsSet("th-last", th);
+      refreshTheme();
     }
   }, () => {});
+  if (S.prefsUnsub) S.prefsUnsub();
+  S.prefsUnsub = onSnapshot(collection(db, "users", S.user.uid, "trips"), (snap) => {
+    const m = new Map();
+    snap.docs.forEach((d) => m.set(d.id, d.data()));
+    S.prefs = m; S.prefsLoaded = true;
+    m.forEach((v, k) => lsSet("th-" + S.user.uid + "-" + k, v.theme || ""));
+    refreshTheme();
+    if (!S.tripId) renderHome();
+    else if (S.trip && S.tab === "overview") renderTrip();
+  }, () => { S.prefsLoaded = true; });
 }
-function stopThemeSync() { if (S.themeUnsub) { S.themeUnsub(); S.themeUnsub = null; } }
+function stopThemeSync() {
+  if (S.themeUnsub) { S.themeUnsub(); S.themeUnsub = null; }
+  if (S.prefsUnsub) { S.prefsUnsub(); S.prefsUnsub = null; }
+  S.prefs = new Map(); S.prefsLoaded = false;
+}
+const themeChoice = () => (S.tripId ? tripTheme(S.tripId) || "default" : S.defaultTheme);
 function syncThemeSheet() {
-  document.querySelectorAll(".theme-opt").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.theme === S.theme)));
+  document.querySelectorAll(".theme-opt").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.theme === themeChoice())));
 }
 function themeSheet() {
   const sheet = $("#sheet");
+  const inTrip = !!S.tripId;
+  const dflt = THEMES.find((x) => x.id === S.defaultTheme) || THEMES[0];
   sheet.innerHTML = `<div class="scrim"><div class="sheet" role="dialog" aria-modal="true" aria-label="Choose a theme">
-    <h2>Theme</h2><p class="muted small" style="margin:2px 0 0">This only changes how Travel Hub looks for you. It follows your Google account to your other devices.</p>
-    <div class="themes">${THEMES.map((t) => `<button class="theme-opt" data-theme="${t.id}" aria-pressed="${t.id === S.theme}">
+    <h2>${inTrip ? "Theme for this trip" : "Your default theme"}</h2>
+    <p class="muted small" style="margin:2px 0 0">${inTrip
+      ? "Only you see this. Everyone on the trip picks their own look for it, and it follows your Google account to your other devices."
+      : "This is the look you get on trips where you haven't picked a color. It follows your Google account to your other devices."}</p>
+    <div class="themes">${inTrip ? `<button class="theme-opt" data-theme="default" aria-pressed="false">
+      <span><span class="name">Use my default</span><br><span class="sub">Currently ${esc(dflt.name)}</span></span></button>` : ""}
+    ${THEMES.map((t) => `<button class="theme-opt" data-theme="${t.id}" aria-pressed="false">
       <span><span class="name">${esc(t.name)}</span><br><span class="sub">${t.dark ? "Dark" : "Light"}</span></span>
       <span class="dots">${t.swatches.map((c) => `<i style="background:${c}"></i>`).join("")}</span></button>`).join("")}</div>
     <div class="btns"><button class="primary" type="button" data-done>Done</button></div></div></div>`;
@@ -163,19 +211,24 @@ function themeSheet() {
   $(".scrim", sheet).onclick = (e) => { if (e.target.classList.contains("scrim")) close(); };
   $("[data-done]", sheet).onclick = close;
   sheet.querySelectorAll(".theme-opt").forEach((b) => b.onclick = () => { chooseTheme(b.dataset.theme); syncThemeSheet(); });
+  syncThemeSheet();
 }
-applyTheme(lsGet("th-last"));
+applyTheme(THEME_IDS.includes(lsGet("th-last")) ? lsGet("th-last") : "nature");
 
 const TABS = [
   { id: "overview", label: "Overview" },
+  { id: "today", label: "Today" },
+  { id: "todo", label: "To-do", type: "todo" },
   { id: "plan", label: "Plan", type: "plan" },
   { id: "bookings", label: "Bookings", type: "booking" },
   { id: "lodging", label: "Stays", type: "lodging" },
   { id: "food", label: "Food", type: "restaurant" },
   { id: "ideas", label: "Maybe", type: "idea" },
-  { id: "packing", label: "Packing", type: "packing" },
+  { id: "packing", label: "Packing", type: "packing", editorsOnly: true },
+  { id: "budget", label: "Budget" },
   { id: "notes", label: "Notes", type: "note" }
 ];
+const visibleTabs = () => TABS.filter((x) => !x.editorsOnly || canEdit());
 
 const SCHEMAS = {
   booking: { name: "booking", fields: [
@@ -185,17 +238,19 @@ const SCHEMAS = {
     { k: "confirmation", label: "Confirmation number", t: "text" },
     { k: "phone", label: "Phone", t: "tel" },
     { k: "address", label: "Address", t: "text" },
+    { k: "cost", label: "Cost (optional)", t: "number" },
     { k: "notes", label: "Notes", t: "textarea" }
   ] },
   lodging: { name: "stay", fields: [
     { k: "title", label: "Name", t: "text", req: 1, ph: "Sedona Airbnb" },
     { k: "address", label: "Address", t: "text" },
     { k: "checkIn", label: "Check in date", t: "date" },
-    { k: "checkInTime", label: "Check in time", t: "text", ph: "after 4 PM" },
+    { k: "checkInTime", label: "Check in time (optional)", t: "time" },
     { k: "checkOut", label: "Check out date", t: "date" },
-    { k: "checkOutTime", label: "Check out time", t: "text", ph: "by 10 AM" },
+    { k: "checkOutTime", label: "Check out time (optional)", t: "time" },
     { k: "confirmation", label: "Confirmation number", t: "text" },
     { k: "phone", label: "Host or front desk phone", t: "tel" },
+    { k: "cost", label: "Cost (optional)", t: "number" },
     { k: "notes", label: "Notes", t: "textarea" }
   ] },
   plan: { name: "plan item", fields: [
@@ -203,6 +258,7 @@ const SCHEMAS = {
     { k: "time", label: "Time (optional)", t: "time" },
     { k: "title", label: "What", t: "text", req: 1, ph: "Hike, drive, dinner..." },
     { k: "status", label: "Status", t: "select", opts: ["Confirmed", "Maybe"] },
+    { k: "cost", label: "Cost (optional)", t: "number" },
     { k: "notes", label: "Notes", t: "textarea" }
   ] },
   idea: { name: "idea", fields: [
@@ -217,6 +273,13 @@ const SCHEMAS = {
     { k: "status", label: "Status", t: "select", opts: ["Option", "Booked", "Been there"] },
     { k: "link", label: "Link", t: "url" },
     { k: "phone", label: "Phone", t: "tel" },
+    { k: "cost", label: "Cost (optional)", t: "number" },
+    { k: "notes", label: "Notes", t: "textarea" }
+  ] },
+  todo: { name: "to-do", fields: [
+    { k: "title", label: "What still needs planning", t: "text", req: 1, ph: "Book rental car, reserve dinner..." },
+    { k: "assignee", label: "Who is handling it", t: "select", opts: ["Anyone"] },
+    { k: "due", label: "Plan by (optional)", t: "date" },
     { k: "notes", label: "Notes", t: "textarea" }
   ] },
   packing: { name: "packing item", fields: [{ k: "title", label: "Item", t: "text", req: 1 }] },
@@ -246,6 +309,7 @@ onAuthStateChanged(auth, (user) => {
   S.email = (user && user.email ? user.email : "").toLowerCase();
   if (user) { startTripsListeners(); startThemeSync(); } else { stopTripsListeners(); stopThemeSync(); }
   S.tripId = null; // force the router to re-open the trip with the new identity
+  if (user) refreshTheme(); else applyTheme(S.defaultTheme);
   route();
 });
 
@@ -294,6 +358,8 @@ function openTrip(id) {
   if (S.tripId === id) return;
   stopTripListeners();
   S.tripId = id; S.trip = null; S.items = []; S.tripError = null; S.tab = "overview";
+  S.packing = []; S.comments = []; S.opened = false; S.migrating = false;
+  refreshTheme();
   root.innerHTML = `<p class="muted center pad">Opening trip...</p>`;
   S.tripUnsubs.push(onSnapshot(doc(db, "trips", id), (snap) => {
     if (!snap.exists()) {
@@ -304,6 +370,12 @@ function openTrip(id) {
     } else {
       S.trip = { id, ...snap.data() };
       S.tripError = roleOf(S.trip) ? null : "You haven't been invited to this trip. Ask the owner to add " + S.email + ".";
+      if (!S.opened && roleOf(S.trip)) {
+        S.opened = true;
+        const today = todayStr();
+        if (S.trip.startDate && S.trip.startDate <= today && (S.trip.endDate || S.trip.startDate) >= today) S.tab = "today";
+      }
+      migratePacking();
     }
     renderTrip();
   }, () => {
@@ -313,8 +385,35 @@ function openTrip(id) {
   }));
   S.tripUnsubs.push(onSnapshot(collection(db, "trips", id, "items"), (snap) => {
     S.items = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    migratePacking();
+    const tb = $('.tab[data-tab="todo"]');
+    if (tb) tb.textContent = "To-do" + (openTodos() ? ` (${openTodos()})` : "");
     renderList();
   }, () => {}));
+  // Packing lists are private: this only ever asks for your own items.
+  S.tripUnsubs.push(onSnapshot(query(collection(db, "trips", id, "packing"), where("uid", "==", S.user.uid)), (snap) => {
+    S.packing = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    if (S.tab === "packing") renderList();
+  }, () => { S.packing = []; }));
+  S.tripUnsubs.push(onSnapshot(collection(db, "trips", id, "comments"), (snap) => {
+    S.comments = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    refreshCommentSheet();
+    if (S.tab === "food" || S.tab === "ideas") renderList();
+  }, () => {}));
+}
+
+// Packing items made before lists became private move into the owner's own list, once.
+function migratePacking() {
+  if (S.migrating || !S.trip || !S.user || !isOwner()) return;
+  const old = S.items.filter((i) => i.type === "packing");
+  if (!old.length) return;
+  S.migrating = true;
+  const b = writeBatch(db);
+  old.forEach((i) => {
+    b.set(doc(collection(db, "trips", S.tripId, "packing")), { title: i.title, done: !!i.done, uid: S.user.uid, createdAt: i.createdAt || Date.now() });
+    b.delete(doc(db, "trips", S.tripId, "items", i.id));
+  });
+  b.commit().catch(() => { S.migrating = false; });
 }
 
 /* ---------- router ---------- */
@@ -322,7 +421,7 @@ function route() {
   if (!S.user) { stopTripListeners(); S.tripId = null; renderLogin(); return; }
   const m = location.hash.match(/^#\/trip\/([A-Za-z0-9]+)/);
   if (m) openTrip(m[1]);
-  else { stopTripListeners(); S.tripId = null; S.trip = null; renderHome(); }
+  else { stopTripListeners(); S.tripId = null; S.trip = null; refreshTheme(); renderHome(); }
 }
 window.addEventListener("hashchange", route);
 
@@ -336,20 +435,22 @@ function renderLogin() {
   $("#signin").onclick = signIn;
 }
 
-function tripCard(t) {
+function tripCard(t, archived) {
   const role = roleOf(t);
   const label = role === "owner" ? "Owner" : role === "editor" ? "Can edit" : "View only";
   return `<a class="card tap" href="#/trip/${t.id}" style="text-decoration:none;color:inherit">
     <div class="row"><span class="title">${esc(t.title || "Untitled trip")}</span><span class="chip ${role === "viewer" ? "muted" : ""}">${label}</span></div>
     <div class="meta">${esc(fmtRange(t.startDate, t.endDate))}</div>
     ${role !== "owner" ? `<div class="meta">Shared by ${esc(t.ownerEmail)}</div>` : ""}
-  </a>`;
+  </a>${archived ? `<div class="actions" style="margin:-2px 2px 10px"><button class="mini" data-unarchive="${t.id}">Restore to my trips</button></div>` : ""}`;
 }
 
 function renderHome() {
   if (!S.user) return;
   const today = todayStr();
-  const all = [...S.trips.values()];
+  const everything = [...S.trips.values()];
+  const archivedTrips = everything.filter((t) => tripPref(t.id).archived).sort((a, b) => (b.startDate || "").localeCompare(a.startDate || ""));
+  const all = everything.filter((t) => !tripPref(t.id).archived);
   const upcoming = all.filter((t) => !(t.endDate || t.startDate) || (t.endDate || t.startDate) >= today)
     .sort((a, b) => (a.startDate || "9999").localeCompare(b.startDate || "9999"));
   const past = all.filter((t) => (t.endDate || t.startDate) && (t.endDate || t.startDate) < today)
@@ -358,15 +459,22 @@ function renderHome() {
     <div class="top"><h1>Travel Hub</h1><button class="iconbtn" id="themebtn">Theme</button><button class="iconbtn" id="signout" title="Sign out">Sign out</button></div>
     <main>
       <p class="muted small" style="margin:10px 2px">Signed in as ${esc(S.email)}</p>
-      ${all.length === 0 ? `<div class="empty">No trips yet. Tap <b>New trip</b> to start one, or ask a friend to invite ${esc(S.email)}.</div>` : ""}
-      ${upcoming.length ? `<div class="section-title">Upcoming and undated</div>${upcoming.map(tripCard).join("")}` : ""}
-      ${past.length ? `<div class="section-title">Past</div>${past.map(tripCard).join("")}` : ""}
+      ${all.length === 0 && !archivedTrips.length ? `<div class="empty">No trips yet. Tap <b>New trip</b> to start one, or ask a friend to invite ${esc(S.email)}.</div>` : ""}
+      ${upcoming.length ? `<div class="section-title">Upcoming and undated</div>${upcoming.map((t) => tripCard(t)).join("")}` : ""}
+      ${past.length ? `<div class="section-title">Past</div>${past.map((t) => tripCard(t)).join("")}` : ""}
+      ${archivedTrips.length ? `<div class="actions" style="margin-top:22px"><button class="mini" id="togarch" aria-expanded="${S.showArchived}">${S.showArchived ? "Hide" : "Show"} archived trips (${archivedTrips.length})</button></div>
+        ${S.showArchived ? archivedTrips.map((t) => tripCard(t, true)).join("") : ""}` : ""}
     </main>
     <button class="primary fab" id="newtrip">+ New trip</button>`;
   $("#signout").onclick = () => signOut(auth);
   $("#themebtn").onclick = themeSheet;
   $("#newtrip").onclick = newTripSheet;
+  if ($("#togarch")) $("#togarch").onclick = () => { S.showArchived = !S.showArchived; renderHome(); };
 }
+document.addEventListener("click", (e) => {
+  const u = e.target.closest("[data-unarchive]");
+  if (u && S.user) { savePref(u.dataset.unarchive, { archived: false }); renderHome(); toast("Restored"); }
+});
 
 function newTripSheet() {
   openForm({
@@ -401,15 +509,16 @@ function renderTrip() {
     $("#themebtn").onclick = themeSheet;
     return;
   }
+  if (S.tab === "packing" && !canEdit()) S.tab = "overview";
   // Don't clobber the overview form while someone is typing in it.
-  if (S.tab === "overview" && $("#content") && $("#content").contains(document.activeElement) && document.activeElement.matches("input,textarea,select")) return;
+  if ((S.tab === "overview" || S.tab === "budget") && $("#content") && $("#content").contains(document.activeElement) && document.activeElement.matches("input,textarea,select")) return;
 
   const role = myRole();
   const roleLabel = role === "owner" ? "Owner" : role === "editor" ? "Can edit" : "View only";
   root.innerHTML = `
     <div class="top"><button class="iconbtn" id="back" aria-label="Back to trips">&lsaquo; Trips</button>
       <h1>${esc(t.title || "Untitled trip")}</h1><span class="chip ${role === "viewer" ? "muted" : ""}">${roleLabel}</span><button class="iconbtn" id="themebtn">Theme</button></div>
-    <nav class="tabs" role="tablist">${TABS.map((x) => `<button class="tab" role="tab" data-tab="${x.id}" aria-selected="${x.id === S.tab}">${x.label}</button>`).join("")}</nav>
+    <nav class="tabs" role="tablist">${visibleTabs().map((x) => `<button class="tab" role="tab" data-tab="${x.id}" aria-selected="${x.id === S.tab}">${x.label}${x.id === "todo" && openTodos() ? ` (${openTodos()})` : ""}</button>`).join("")}</nav>
     <main id="content"></main>`;
   $("#back").onclick = () => { location.hash = "#/"; };
   $("#themebtn").onclick = themeSheet;
@@ -420,12 +529,17 @@ function renderTrip() {
 function renderTabShell() {
   const c = $("#content");
   if (S.tab === "overview") { renderOverview(c); return; }
+  if (S.tab === "today") { renderToday(c); return; }
+  if (S.tab === "budget") { renderBudget(c); return; }
   const tab = TABS.find((x) => x.id === S.tab);
   const sc = SCHEMAS[tab.type];
+  const quick = (tab.type === "packing" || tab.type === "todo") && canEdit();
   c.innerHTML = `${tab.type === "plan" ? `<div class="actions" style="margin:12px 0 2px"><button class="mini" id="exportics">Download whole trip (.ics)</button></div>
     <p class="muted small" style="margin:4px 2px 0">Tap Add to Google Calendar on any entry for just that one, or download the whole trip as one calendar file to import.</p>` : ""}
     ${(tab.type === "booking" || tab.type === "lodging") && canEdit() ? `<div class="actions" style="margin:12px 0 2px"><button class="mini js-import" type="button">Import from confirmations</button></div>` : ""}
-    ${tab.type === "packing" && canEdit() ? `<form id="quickadd" class="inline" style="margin:10px 0"><input id="quickin" placeholder="Add an item and press enter" autocomplete="off"><button class="primary" type="submit">Add</button></form>` : ""}
+    ${tab.type === "packing" ? `<p class="muted small" style="margin:12px 2px 0">This is your own list. Nobody else on the trip can see it.</p>` : ""}
+    ${tab.type === "todo" ? `<p class="muted small" style="margin:12px 2px 0">Things that still need to be planned. Everyone on the trip sees the same list.</p>` : ""}
+    ${quick ? `<form id="quickadd" class="inline" style="margin:10px 0"><input id="quickin" placeholder="${tab.type === "todo" ? "Add a to-do and press enter" : "Add an item and press enter"}" autocomplete="off"><button class="primary" type="submit">Add</button></form>` : ""}
     <div id="list"></div>
     ${canEdit() && tab.type !== "packing" ? `<button class="primary fab" id="add">+ Add ${sc.name}</button>` : ""}`;
   if ($("#add")) $("#add").onclick = () => itemSheet(tab.type, null, defaultsFor(tab.type));
@@ -435,7 +549,8 @@ function renderTabShell() {
     e.preventDefault();
     const v = $("#quickin").value.trim();
     if (!v) return;
-    addDoc(collection(db, "trips", S.tripId, "items"), { type: "packing", title: v, done: false, createdAt: Date.now(), createdBy: S.email }).catch(fail);
+    if (tab.type === "packing") addDoc(collection(db, "trips", S.tripId, "packing"), { title: v, done: false, uid: S.user.uid, createdAt: Date.now() }).catch(fail);
+    else addDoc(collection(db, "trips", S.tripId, "items"), { type: "todo", title: v, assignee: "Anyone", due: "", notes: "", done: false, createdAt: Date.now(), createdBy: S.email }).catch(fail);
     $("#quickin").value = "";
   };
   renderList();
@@ -445,6 +560,7 @@ function defaultsFor(type) {
   if (type === "plan") return { date: S.trip.startDate || "", status: "Confirmed" };
   if (type === "booking") return { kind: "Flight" };
   if (type === "restaurant") return { status: "Option" };
+  if (type === "todo") return { assignee: "Anyone" };
   return {};
 }
 
@@ -452,53 +568,121 @@ const link = (href, text, ext) => `<a class="mini" href="${esc(href)}"${ext ? ' 
 const addrLink = (a) => `<div class="meta"><a class="addr" href="${esc(mapsUrl(a))}" target="_blank" rel="noopener noreferrer">${esc(a)}</a></div>`;
 const copyBtn = (v, text) => `<button class="mini" data-copy="${esc(v)}">${text}</button>`;
 
+/* ---------- small shared helpers: names, money, times ---------- */
+const isHHMM = (v) => /^([01]\d|2[0-3]):[0-5]\d$/.test(v || "");
+const showTime = (v) => (isHHMM(v) ? fmtTime(v) : v || "");
+const money = (n) => new Intl.NumberFormat(undefined, { style: "currency", currency: "USD" }).format(n);
+const hasCost = (i) => typeof i.cost === "number" && isFinite(i.cost) && i.cost > 0;
+const parseCost = (x) => { if (x === "" || x == null) return ""; const n = Number(x); return isFinite(n) && n >= 0 && n <= 1e7 ? Math.round(n * 100) / 100 : NaN; };
+const costLine = (i) => (hasCost(i) ? `<div class="meta">Cost: <b>${esc(money(i.cost))}</b></div>` : "");
+const nameOf = (email) => {
+  if (!email || email === "Anyone") return "Anyone";
+  if (email === S.email) return "You";
+  const p = String(email).split("@")[0].replace(/[._-]+/g, " ");
+  return p.charAt(0).toUpperCase() + p.slice(1);
+};
+const myName = () => {
+  const first = ((S.user && S.user.displayName) || "").split(" ")[0];
+  if (first) return first;
+  const p = String(S.email || "").split("@")[0].replace(/[._-]+/g, " ");
+  return p ? p.charAt(0).toUpperCase() + p.slice(1) : "Someone";
+};
+const openTodos = () => S.items.filter((i) => i.type === "todo" && !i.done).length;
+
+/* Files attached to bookings, stays and restaurants. */
+function fileBar(i, edit) {
+  const files = Array.isArray(i.files) ? i.files : [];
+  if (!files.length && !edit) return "";
+  return files.map((f) => `<button class="mini" type="button" data-file="${esc(i.id)}|${esc(f.id)}">${esc(f.name)}</button>`).join("") +
+    (edit && files.length < 6 ? `<button class="mini" type="button" data-attach="${esc(i.id)}">+ Attach file</button>` : "");
+}
+/* Voting and comments on restaurants and ideas. */
+function voteBar(i, edit) {
+  const votes = i.votes && typeof i.votes === "object" ? i.votes : {};
+  const n = Object.keys(votes).length;
+  const mine = S.user && votes[S.user.uid];
+  const cn = S.comments.filter((c) => c.itemId === i.id).length;
+  return (edit ? `<button class="mini" type="button" data-vote="${esc(i.id)}" aria-pressed="${!!mine}">${mine ? "Voted" : "Vote"}${n ? ` (${n})` : ""}</button>` : n ? `<span class="chip">${n} vote${n > 1 ? "s" : ""}</span>` : "") +
+    `<button class="mini" type="button" data-comments="${esc(i.id)}">Comments${cn ? ` (${cn})` : ""}</button>`;
+}
+const voterLine = (i) => {
+  const names = Object.values(i.votes && typeof i.votes === "object" ? i.votes : {}).map((v) => String(v).slice(0, 30)).sort();
+  return names.length ? `<div class="meta">Votes: ${esc(names.join(", "))}</div>` : "";
+};
+
 function renderList() {
+  if (!S.trip) return;
+  if (S.tab === "today" || S.tab === "budget") {
+    const cc = $("#content");
+    if (cc && !(cc.contains(document.activeElement) && document.activeElement.matches("input,textarea,select"))) (S.tab === "today" ? renderToday : renderBudget)(cc);
+    return;
+  }
   const el = $("#list");
-  if (!el || S.tab === "overview" || !S.trip) return;
+  if (!el || S.tab === "overview") return;
   const tab = TABS.find((x) => x.id === S.tab);
-  const items = S.items.filter((i) => i.type === tab.type);
   const edit = canEdit();
+  const items = tab.type === "packing" ? S.packing : S.items.filter((i) => i.type === tab.type);
   const cardOpen = (i) => `<div class="card ${edit ? "tap" : ""}" data-id="${i.id}"${edit ? ' role="button" tabindex="0"' : ""}>`;
+  const act = (...parts) => { const h = parts.filter(Boolean).join(""); return h ? `<div class="actions">${h}</div>` : ""; };
   let html = "";
 
   if (tab.type === "plan") html = renderPlan(items, cardOpen, edit);
-  else if (!items.length) html = `<div class="empty">Nothing here yet.${edit ? " Tap the button below to add something." : ""}</div>`;
+  else if (!items.length && tab.type !== "packing") html = `<div class="empty">Nothing here yet.${edit ? " Tap the button below to add something." : ""}</div>`;
   else if (tab.type === "booking") {
-    html = items.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0)).map((i) => (i.kind === "Flight" && Array.isArray(i.legs) && i.legs.length) ? flightCard(i, cardOpen) : `${cardOpen(i)}
+    html = items.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0)).map((i) => (i.kind === "Flight" && Array.isArray(i.legs) && i.legs.length) ? flightCard(i, cardOpen, edit) : `${cardOpen(i)}
       <div class="row"><span class="title">${esc(i.title)}</span><span class="chip">${esc(i.kind || "Booking")}</span></div>
       ${bookingWhen(i) ? `<div class="meta">${esc(bookingWhen(i))}</div>` : ""}
       ${i.address ? addrLink(i.address) : ""}
       ${i.confirmation ? `<div class="meta">Confirmation: <b>${esc(i.confirmation)}</b></div>` : ""}
+      ${costLine(i)}
       ${i.notes ? `<div class="notes">${esc(i.notes)}</div>` : ""}
-      <div class="actions">${i.confirmation ? copyBtn(i.confirmation, "Copy number") : ""}${i.phone ? link(telHref(i.phone), "Call " + esc(i.phone)) : ""}</div></div>`).join("");
+      ${act(i.confirmation ? copyBtn(i.confirmation, "Copy number") : "", i.phone ? link(telHref(i.phone), "Call " + esc(i.phone)) : "", fileBar(i, edit))}</div>`).join("");
   } else if (tab.type === "lodging") {
     html = items.sort((a, b) => (a.checkIn || "9999").localeCompare(b.checkIn || "9999")).map((i) => `${cardOpen(i)}
       <div class="row"><span class="title">${esc(i.title)}</span></div>
       ${i.address ? addrLink(i.address) : ""}
-      <div class="meta">${i.checkIn ? `In: ${esc(fmtDate(i.checkIn))} ${esc(i.checkInTime || "")}` : ""}${i.checkIn && i.checkOut ? " &middot; " : ""}${i.checkOut ? `Out: ${esc(fmtDate(i.checkOut))} ${esc(i.checkOutTime || "")}` : ""}</div>
+      <div class="meta">${i.checkIn ? `In: ${esc(fmtDate(i.checkIn))} ${esc(showTime(i.checkInTime))}` : ""}${i.checkIn && i.checkOut ? " &middot; " : ""}${i.checkOut ? `Out: ${esc(fmtDate(i.checkOut))} ${esc(showTime(i.checkOutTime))}` : ""}</div>
       ${i.confirmation ? `<div class="meta">Confirmation: <b>${esc(i.confirmation)}</b></div>` : ""}
+      ${costLine(i)}
       ${i.notes ? `<div class="notes">${esc(i.notes)}</div>` : ""}
-      <div class="actions">${i.confirmation ? copyBtn(i.confirmation, "Copy number") : ""}${i.phone ? link(telHref(i.phone), "Call") : ""}</div></div>`).join("");
+      ${act(i.confirmation ? copyBtn(i.confirmation, "Copy number") : "", i.phone ? link(telHref(i.phone), "Call") : "", fileBar(i, edit))}</div>`).join("");
   } else if (tab.type === "restaurant") {
     const rank = { "Booked": 0, "Option": 1, "Been there": 2 };
-    html = items.sort((a, b) => (rank[a.status] ?? 1) - (rank[b.status] ?? 1) || (a.createdAt || 0) - (b.createdAt || 0)).map((i) => `${cardOpen(i)}
+    const nv = (i) => Object.keys(i.votes || {}).length;
+    html = items.sort((a, b) => (rank[a.status] ?? 1) - (rank[b.status] ?? 1) || nv(b) - nv(a) || (a.createdAt || 0) - (b.createdAt || 0)).map((i) => `${cardOpen(i)}
       <div class="row"><span class="title">${esc(i.title)}</span><span class="chip ${i.status === "Been there" ? "muted" : ""}">${esc(i.status || "Option")}</span></div>
       <div class="meta">${esc([i.cuisine, i.area].filter(Boolean).join(" · "))}</div>
+      ${costLine(i)}
       ${i.notes ? `<div class="notes">${esc(i.notes)}</div>` : ""}
-      <div class="actions">${safeUrl(i.link) ? link(safeUrl(i.link), "Website", 1) : ""}${i.phone ? link(telHref(i.phone), "Call") : ""}${i.area || i.title ? link(mapsUrl(i.title + " " + (i.area || "")), "Map", 1) : ""}</div></div>`).join("");
+      ${voterLine(i)}
+      ${act(safeUrl(i.link) ? link(safeUrl(i.link), "Website", 1) : "", i.phone ? link(telHref(i.phone), "Call") : "", i.area || i.title ? link(mapsUrl(i.title + " " + (i.area || "")), "Map", 1) : "", voteBar(i, edit), fileBar(i, edit))}</div>`).join("");
   } else if (tab.type === "idea") {
-    html = items.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0)).map((i) => `${cardOpen(i)}
+    const nv = (i) => Object.keys(i.votes || {}).length;
+    html = items.sort((a, b) => nv(b) - nv(a) || (a.createdAt || 0) - (b.createdAt || 0)).map((i) => `${cardOpen(i)}
       <div class="row"><span class="title">${esc(i.title)}</span></div>
       ${i.notes ? `<div class="notes">${esc(i.notes)}</div>` : ""}
-      <div class="actions">${safeUrl(i.link) ? link(safeUrl(i.link), "Open link", 1) : ""}${edit ? `<button class="mini" data-move="${i.id}">Move to a day</button>` : ""}</div></div>`).join("");
+      ${voterLine(i)}
+      ${act(safeUrl(i.link) ? link(safeUrl(i.link), "Open link", 1) : "", edit ? `<button class="mini" data-move="${i.id}">Move to a day</button>` : "", voteBar(i, edit))}</div>`).join("");
+  } else if (tab.type === "todo") {
+    const today = todayStr();
+    const byDue = (a, b) => (a.due || "9999").localeCompare(b.due || "9999") || (a.createdAt || 0) - (b.createdAt || 0);
+    const open = items.filter((i) => !i.done).sort(byDue);
+    const done = items.filter((i) => i.done).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+    const row = (i) => `<div class="check ${i.done ? "done" : ""}">
+      <input type="checkbox" data-check="${i.id}" ${i.done ? "checked" : ""} ${edit ? "" : "disabled"} aria-label="Done: ${esc(i.title)}">
+      <span class="label"${edit ? ` data-edit-todo="${i.id}" role="button" tabindex="0"` : ""}>${esc(i.title)}
+        <span class="meta" style="display:block;font-size:0.86rem;color:var(--muted)">${esc([nameOf(i.assignee || "Anyone")].join(""))}${i.due ? ` &middot; <span ${!i.done && i.due < today ? 'style="color:var(--danger);font-weight:600"' : ""}>${!i.done && i.due < today ? "Overdue, " : "Plan by "}${esc(fmtDate(i.due))}</span>` : ""}</span>
+        ${i.notes ? `<span class="meta" style="display:block;font-size:0.86rem;color:var(--muted);white-space:pre-wrap">${esc(i.notes)}</span>` : ""}</span></div>`;
+    html = `<div class="section-title">${open.length} to do</div>${open.map(row).join("") || `<div class="empty">Nothing left to plan.</div>`}` +
+      (done.length ? `<div class="section-title">Done (${done.length})</div>${done.map(row).join("")}` : "");
   } else if (tab.type === "packing") {
     const sorted = items.sort((a, b) => (a.done === b.done ? (a.createdAt || 0) - (b.createdAt || 0) : a.done ? 1 : -1));
     const done = items.filter((i) => i.done).length;
     html = (items.length ? `<div class="section-title">${done} of ${items.length} packed</div>` : "") +
       (sorted.length ? sorted.map((i) => `<div class="check ${i.done ? "done" : ""}">
-        <input type="checkbox" data-check="${i.id}" ${i.done ? "checked" : ""} ${edit ? "" : "disabled"} aria-label="Packed: ${esc(i.title)}">
+        <input type="checkbox" data-pcheck="${i.id}" ${i.done ? "checked" : ""} aria-label="Packed: ${esc(i.title)}">
         <span class="label">${esc(i.title)}</span>
-        ${edit ? `<button class="iconbtn" data-remove="${i.id}" aria-label="Remove ${esc(i.title)}">&times;</button>` : ""}</div>`).join("") : `<div class="empty">Nothing on the list yet.</div>`);
+        <button class="iconbtn" data-premove="${i.id}" aria-label="Remove ${esc(i.title)}">&times;</button></div>`).join("") : `<div class="empty">Nothing on your list yet.</div>`);
   } else if (tab.type === "note") {
     html = items.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0)).map((i) => `${cardOpen(i)}
       <div class="title">${esc(i.title)}</div>${i.body ? `<div class="notes">${esc(i.body)}</div>` : ""}</div>`).join("") ||
@@ -619,10 +803,11 @@ function timelineEntries() {
     } else if (i.type === "lodging") {
       if (!i.checkIn && !i.checkOut) { undated++; return; }
       const d = (when) => joinLines(when, i.confirmation && "Confirmation: " + i.confirmation, i.phone && "Phone: " + i.phone, i.notes);
-      if (i.checkIn) out.push({ src: i, date: i.checkIn, time: "", timeText: i.checkInTime || "", sort: "23:58", chip: "Stay", title: "Check in: " + i.title, sub: "", addr: i.address,
-        ev: mkEv(`${i.id}-in`, "Check in: " + i.title, i.checkIn, "", { location: i.address, details: d(i.checkInTime && "Check in " + i.checkInTime) }) });
-      if (i.checkOut) out.push({ src: i, date: i.checkOut, time: "", timeText: i.checkOutTime || "", sort: "00:00", chip: "Stay", title: "Check out: " + i.title, sub: "",
-        ev: mkEv(`${i.id}-out`, "Check out: " + i.title, i.checkOut, "", { location: i.address, details: d(i.checkOutTime && "Check out " + i.checkOutTime) }) });
+      const tIn = isHHMM(i.checkInTime) ? i.checkInTime : "", tOut = isHHMM(i.checkOutTime) ? i.checkOutTime : "";
+      if (i.checkIn) out.push({ src: i, date: i.checkIn, time: tIn, timeText: i.checkInTime || "", sort: tIn || "23:58", chip: "Stay", title: "Check in: " + i.title, sub: "", addr: i.address,
+        ev: mkEv(`${i.id}-in`, "Check in: " + i.title, i.checkIn, tIn, { location: i.address, details: d(i.checkInTime && "Check in " + showTime(i.checkInTime)) }) });
+      if (i.checkOut) out.push({ src: i, date: i.checkOut, time: tOut, timeText: i.checkOutTime || "", sort: tOut || "00:00", chip: "Stay", title: "Check out: " + i.title, sub: "",
+        ev: mkEv(`${i.id}-out`, "Check out: " + i.title, i.checkOut, tOut, { location: i.address, details: d(i.checkOutTime && "Check out " + showTime(i.checkOutTime)) }) });
     }
   });
   return { out, undated };
@@ -636,7 +821,7 @@ function derivedCard(e, edit) {
     ${e.ev ? `<div class="actions">${gcalBtn(e.ev)}</div>` : ""}</div>`;
 }
 
-function renderPlan(items, cardOpen, edit) {
+function planByDate(items, cardOpen, edit) {
   const t = S.trip;
   const byDate = new Map();
   if (t.startDate) {
@@ -649,21 +834,97 @@ function renderPlan(items, cardOpen, edit) {
     sort: i.time || "23:50", created: i.createdAt || 0,
     html: `${cardOpen(i)}<div class="row"><span><span class="time">${esc(fmtTime(i.time) || "Anytime")}</span> <span class="title">${esc(i.title)}</span></span>
       ${i.status === "Maybe" ? '<span class="chip maybe">Maybe</span>' : ""}</div>
+      ${costLine(i)}
       ${i.notes ? `<div class="notes">${esc(i.notes)}</div>` : ""}
       ${i.date ? `<div class="actions">${gcalBtn(planEvent(i))}</div>` : ""}</div>`
   }));
   const { out, undated } = timelineEntries();
   out.forEach((e) => put(e.date, { sort: e.sort, created: e.src.createdAt || 0, html: derivedCard(e, edit) }));
+  return { byDate, undated };
+}
+const sortEntries = (list) => list.sort((a, b) => a.sort.localeCompare(b.sort) || a.created - b.created);
+
+function renderPlan(items, cardOpen, edit) {
+  const t = S.trip;
+  const { byDate, undated } = planByDate(items, cardOpen, edit);
   const note = undated ? `<p class="muted small" style="margin:10px 2px">${undated} booking${undated > 1 ? "s or stays have" : " or stay has"} no date yet, so ${undated > 1 ? "they aren't" : "it isn't"} on this timeline.</p>` : "";
   if (!byDate.size) return `${note}<div class="empty">Set the trip dates on the Overview tab to get a day-by-day plan.</div>`;
   const dates = [...byDate.keys()].sort();
   return note + dates.map((d) => {
-    const list = byDate.get(d).sort((a, b) => a.sort.localeCompare(b.sort) || a.created - b.created);
+    const list = sortEntries(byDate.get(d));
     const n = t.startDate && d >= t.startDate ? Math.round((parseDate(d) - parseDate(t.startDate)) / 86400000) + 1 : null;
     return `<div class="day-head"><h3>${d ? esc(fmtDate(d)) : "No day set"}</h3><span class="muted small">${n ? "Day " + n : ""}</span></div>
       ${list.map((x) => x.html).join("") || `<div class="meta" style="margin:4px 2px">Nothing planned yet</div>`}
       ${edit && d ? `<div class="actions"><button class="mini" data-addday="${d}">+ Add to this day</button></div>` : ""}`;
   }).join("");
+}
+
+/* ---------- today view ---------- */
+function renderToday(c) {
+  const t = S.trip, edit = canEdit(), today = todayStr();
+  const cardOpen = (i) => `<div class="card ${edit ? "tap" : ""}" data-id="${i.id}"${edit ? ' role="button" tabindex="0"' : ""}>`;
+  if (!t.startDate) { c.innerHTML = `<div class="empty">Set the trip dates on the Overview tab and this tab will show what's happening each day.</div>`; return; }
+  const end = t.endDate && t.endDate >= t.startDate ? t.endDate : t.startDate;
+  const { byDate } = planByDate(S.items.filter((i) => i.type === "plan"), cardOpen, edit);
+  const day = (d) => { const l = sortEntries(byDate.get(d) || []); return l.length ? l.map((x) => x.html).join("") : `<div class="meta" style="margin:4px 2px">Nothing planned</div>`; };
+  const diff = (a, b) => Math.round((parseDate(b) - parseDate(a)) / 86400000);
+  const todos = S.items.filter((i) => i.type === "todo" && !i.done && i.due && i.due <= today && (!i.assignee || i.assignee === "Anyone" || i.assignee === S.email));
+  let html = "";
+  if (today < t.startDate) {
+    const n = diff(today, t.startDate);
+    html = `<section class="panel"><h2>${n === 1 ? "Tomorrow" : n + " days to go"}</h2><div class="meta">${esc(t.title)} starts ${esc(fmtDate(t.startDate))}.</div>
+      ${openTodos() ? `<div class="actions"><button class="mini" data-gotab="todo">${openTodos()} to-do${openTodos() > 1 ? "s" : ""} still open</button></div>` : ""}</section>
+      <div class="day-head"><h3>First day: ${esc(fmtDate(t.startDate))}</h3></div>${day(t.startDate)}`;
+  } else if (today > end) {
+    html = `<section class="panel"><h2>This trip is over</h2><div class="meta">It ran ${esc(fmtRange(t.startDate, t.endDate))}. You can still look back at everything on the other tabs.</div></section>`;
+  } else {
+    const n = diff(t.startDate, today) + 1, total = diff(t.startDate, end) + 1;
+    const tomorrow = addDays(today, 1);
+    html = `<section class="panel"><h2>Day ${n} of ${total}</h2><div class="meta">${esc(fmtDate(today, { weekday: "long", month: "long", day: "numeric" }))}</div></section>
+      ${todos.length ? `<div class="section-title">To-dos due</div>${todos.map((i) => `<div class="check"><input type="checkbox" data-check="${i.id}" ${edit ? "" : "disabled"} aria-label="Done: ${esc(i.title)}"><span class="label">${esc(i.title)}</span></div>`).join("")}` : ""}
+      <div class="day-head"><h3>Today</h3></div>${day(today)}
+      ${tomorrow <= end ? `<div class="day-head"><h3>Tomorrow, ${esc(fmtDate(tomorrow))}</h3></div>${day(tomorrow)}` : ""}`;
+  }
+  c.innerHTML = html;
+  c.querySelectorAll("[data-gotab]").forEach((b) => b.onclick = () => { S.tab = b.dataset.gotab; renderTrip(); window.scrollTo(0, 0); });
+}
+
+/* ---------- budget ---------- */
+function budgetRows() {
+  const groups = { booking: "Bookings", lodging: "Stays", plan: "Plan", restaurant: "Food" };
+  const counted = (i) => hasCost(i) && (i.type === "booking" || i.type === "lodging" || (i.type === "plan" && i.status !== "Maybe") || (i.type === "restaurant" && i.status !== "Option"));
+  return S.items.filter((i) => groups[i.type] && counted(i)).map((i) => ({ i, group: groups[i.type] }));
+}
+function renderBudget(c) {
+  const t = S.trip, edit = canEdit();
+  const rows = budgetRows();
+  const total = rows.reduce((a, r) => a + r.i.cost, 0);
+  const budget = typeof t.budget === "number" && t.budget > 0 ? t.budget : 0;
+  const left = budget - total;
+  const by = {};
+  rows.forEach((r) => { by[r.group] = (by[r.group] || 0) + r.i.cost; });
+  const pct = budget ? Math.min(100, Math.round((total / budget) * 100)) : 0;
+  const uncosted = S.items.filter((i) => (i.type === "booking" || i.type === "lodging") && !hasCost(i)).length;
+  c.innerHTML = `<section class="panel"><h2>Trip total</h2>
+      <div style="font-size:1.8rem;font-weight:700;margin:4px 0" id="b-total">${esc(money(total))}</div>
+      ${budget ? `<div class="meta" id="b-left" style="color:${left < 0 ? "var(--danger)" : "var(--muted)"}">${left < 0 ? esc(money(-left)) + " over a " : esc(money(left)) + " left of a "}${esc(money(budget))} budget</div>
+        <div style="height:10px;border-radius:999px;background:var(--line);margin-top:8px;overflow:hidden"><div style="height:100%;width:${pct}%;background:${left < 0 ? "var(--danger)" : "var(--brand)"}"></div></div>` : `<div class="meta">No budget set.</div>`}
+      ${edit ? `<form id="budgetform" class="inline" style="margin-top:12px"><input id="f-budget" type="number" min="0" step="1" inputmode="decimal" placeholder="Trip budget (optional)" value="${budget || ""}" aria-label="Trip budget"><button class="primary" type="submit">Save</button></form>` : ""}
+    </section>
+    ${Object.keys(by).length ? `<section class="panel"><h2>By category</h2>${Object.entries(by).map(([g, v]) => `<div class="member"><span class="who">${esc(g)}</span><b>${esc(money(v))}</b></div>`).join("")}</section>` : ""}
+    <div class="section-title">Costs</div>
+    ${rows.sort((a, b) => b.i.cost - a.i.cost).map((r) => `<div class="card ${edit ? "tap" : ""}" data-id="${r.i.id}"${edit ? ' role="button" tabindex="0"' : ""}><div class="row"><span class="title">${esc(r.i.title)}</span><b>${esc(money(r.i.cost))}</b></div><div class="meta">${esc(r.group)}</div></div>`).join("") || `<div class="empty">Add a cost to a booking, stay, plan item or restaurant and it will show up here.</div>`}
+    <p class="muted small" style="margin:12px 2px">Counts bookings, stays, confirmed plan items, and restaurants marked Booked or Been there. Maybe items and restaurant options are left out.${uncosted ? ` ${uncosted} booking${uncosted > 1 ? "s or stays have" : " or stay has"} no cost yet.` : ""}</p>`;
+  const f = $("#budgetform");
+  if (f) f.onsubmit = (e) => {
+    e.preventDefault();
+    const raw = $("#f-budget").value.trim();
+    const n = raw === "" ? 0 : Number(raw);
+    if (!isFinite(n) || n < 0 || n > 1e8) { toast("Budget should be a number"); return; }
+    updateDoc(doc(db, "trips", S.tripId), { budget: Math.round(n * 100) / 100 }).catch(fail);
+    toast("Saved");
+    document.activeElement.blur();
+  };
 }
 
 /* ---------- overview, sharing ---------- */
@@ -699,7 +960,16 @@ function renderOverview(c) {
       </form></section>
       <section class="panel"><h2>Delete trip</h2><p class="muted small">This removes the trip and everything in it for everyone.</p>
         <button class="danger" id="deltrip">Delete this trip</button></section>`
-    : `<section class="panel"><h2>Sharing</h2><div class="meta">Shared by ${esc(t.ownerEmail)}. You have ${myRole() === "editor" ? "edit" : "view-only"} access.</div></section>`}`;
+    : `<section class="panel"><h2>Sharing</h2><div class="meta">Shared by ${esc(t.ownerEmail)}. You have ${myRole() === "editor" ? "edit" : "view-only"} access.</div></section>`}
+    <section class="panel"><h2>Archive</h2>
+      <p class="muted small" style="margin:2px 0 10px">${tripPref(t.id).archived ? "This trip is archived for you. It's hidden from your list of trips, and you can restore it anytime." : "Hide this trip from your list without deleting it. This only affects you. Everyone else still sees it."}</p>
+      <button class="secondary" id="archivebtn" type="button">${tripPref(t.id).archived ? "Restore to my trips" : "Archive this trip for me"}</button></section>`;
+  $("#archivebtn").onclick = () => {
+    const was = !!tripPref(t.id).archived;
+    savePref(t.id, { archived: !was });
+    toast(was ? "Restored" : "Archived. Find it under Archived trips on your home screen.");
+    if (!was) location.hash = "#/"; else renderTrip();
+  };
 
   c.querySelectorAll(".js-import").forEach((b) => b.onclick = importSheet);
   const form = $("#details");
@@ -747,10 +1017,12 @@ async function deleteTrip() {
   if (!navigator.onLine) { toast("Connect to the internet to delete a trip"); return; }
   const id = S.tripId;
   try {
-    const snap = await getDocs(collection(db, "trips", id, "items"));
-    for (let i = 0; i < snap.docs.length; i += 400) {
+    const refs = [];
+    for (const name of ["items", "files", "comments"]) (await getDocs(collection(db, "trips", id, name))).docs.forEach((d) => refs.push(d.ref));
+    (await getDocs(query(collection(db, "trips", id, "packing"), where("uid", "==", S.user.uid)))).docs.forEach((d) => refs.push(d.ref));
+    for (let i = 0; i < refs.length; i += 400) {
       const b = writeBatch(db);
-      snap.docs.slice(i, i + 400).forEach((d) => b.delete(d.ref));
+      refs.slice(i, i + 400).forEach((r) => b.delete(r));
       await b.commit();
     }
     await deleteDoc(doc(db, "trips", id));
@@ -771,7 +1043,7 @@ function openForm({ heading, fields, values, onSave, onDelete, extra }) {
       const req = f.req ? " required" : "";
       if (f.t === "select") return `<label for="${id}">${esc(f.label)}</label><select id="${id}" data-k="${f.k}">${f.opts.map((o) => `<option ${o === v ? "selected" : ""}>${esc(o)}</option>`).join("")}</select>`;
       if (f.t === "textarea") return `<label for="${id}">${esc(f.label)}</label><textarea id="${id}" data-k="${f.k}"${ph}>${esc(v)}</textarea>`;
-      return `<label for="${id}">${esc(f.label)}</label><input id="${id}" data-k="${f.k}" type="${f.t}" value="${esc(v)}"${ph}${req} ${f.t === "url" ? 'inputmode="url" autocapitalize="none"' : ""}>`;
+      return `<label for="${id}">${esc(f.label)}</label><input id="${id}" data-k="${f.k}" type="${f.t}" value="${esc(v)}"${ph}${req} ${f.t === "url" ? 'inputmode="url" autocapitalize="none"' : ""}${f.t === "number" ? ' step="0.01" min="0" inputmode="decimal"' : ""}>`;
     }).join("")}
     ${extra || ""}
     <div class="btns"><button class="primary" type="submit">Save</button>
@@ -796,20 +1068,164 @@ function itemSheet(type, item, defaults, opts = {}) {
   if (type === "booking") { bookingSheet(item, defaults); return; }
   const sc = SCHEMAS[type];
   const col = () => collection(db, "trips", S.tripId, "items");
+  let fields = sc.fields;
+  const values = { ...defaults, ...(item || {}) };
+  if (type === "todo") {
+    const people = [S.trip.ownerEmail, ...(S.trip.editors || [])];
+    fields = fields.map((f) => (f.k === "assignee" ? { ...f, opts: ["Anyone", ...people] } : f));
+    if (!values.assignee) values.assignee = "Anyone";
+  }
+  if (type === "lodging") {
+    // Times used to be free text ("after 4 PM"). Keep that wording in the notes and use the clock pickers from now on.
+    [["checkInTime", "check in"], ["checkOutTime", "check out"]].forEach(([k, label]) => {
+      if (values[k] && !isHHMM(values[k])) { values.notes = [`Earlier ${label} time: ${values[k]}`, values.notes].filter(Boolean).join("\n"); values[k] = ""; }
+    });
+  }
   openForm({
     heading: (opts.heading || (item ? "Edit " : "Add ") + sc.name),
-    fields: sc.fields,
-    values: { ...defaults, ...(item || {}) },
+    fields,
+    values,
     onSave: (v) => {
       if (type === "lodging" && v.checkIn && v.checkOut && v.checkOut < v.checkIn) { toast("Check out is before check in"); return false; }
       if (type === "idea" || type === "restaurant") { if (v.link && !safeUrl(v.link)) { toast("That link doesn't look right"); return false; } if (v.link) v.link = safeUrl(v.link); }
+      if ("cost" in v) { v.cost = parseCost(v.cost); if (Number.isNaN(v.cost)) { toast("Cost should be a number"); return false; } }
       if (item) updateDoc(doc(col(), item.id), { ...v, updatedBy: S.email }).catch(fail);
-      else addDoc(col(), { type, ...v, createdAt: Date.now(), createdBy: S.email }).catch(fail);
+      else addDoc(col(), { type, ...v, ...(type === "todo" ? { done: false } : {}), createdAt: Date.now(), createdBy: S.email }).catch(fail);
       if (opts.afterSave) opts.afterSave();
       return true;
     },
-    onDelete: item && !opts.noDelete ? () => deleteDoc(doc(col(), item.id)).catch(fail) : null
+    onDelete: item && !opts.noDelete ? () => removeItem(item) : null
   });
+}
+
+// Deleting an item also removes the files and comments that belonged to it.
+function removeItem(item) {
+  deleteDoc(doc(db, "trips", S.tripId, "items", item.id)).catch(fail);
+  (item.files || []).forEach((f) => deleteDoc(doc(db, "trips", S.tripId, "files", f.id)).catch(() => {}));
+  S.comments.filter((c) => c.itemId === item.id).forEach((c) => deleteDoc(doc(db, "trips", S.tripId, "comments", c.id)).catch(() => {}));
+}
+
+/* ---------- attachments (photos and small PDFs stored with the trip) ---------- */
+const readDataUrl = (file) => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result)); r.onerror = rej; r.readAsDataURL(file); });
+async function shrinkImage(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = rej; im.src = url; });
+    let scale = Math.min(1, 1600 / Math.max(img.naturalWidth, img.naturalHeight)), q = 0.78, out = "";
+    for (let n = 0; n < 8; n++) {
+      const cv = document.createElement("canvas");
+      cv.width = Math.max(1, Math.round(img.naturalWidth * scale)); cv.height = Math.max(1, Math.round(img.naturalHeight * scale));
+      cv.getContext("2d").drawImage(img, 0, 0, cv.width, cv.height);
+      out = cv.toDataURL("image/jpeg", q);
+      if (out.length <= 600000) return out;
+      scale *= 0.8; q = Math.max(0.5, q - 0.06);
+    }
+    return out;
+  } finally { URL.revokeObjectURL(url); }
+}
+function pickFile(itemId) {
+  const inp = document.createElement("input");
+  inp.type = "file"; inp.accept = "image/*,application/pdf";
+  inp.onchange = () => { const f = inp.files && inp.files[0]; if (f) attachFile(itemId, f); };
+  inp.click();
+}
+async function attachFile(itemId, file) {
+  const item = S.items.find((i) => i.id === itemId);
+  if (!item || !canEdit()) return;
+  if ((item.files || []).length >= 6) { toast("Up to 6 files on one item"); return; }
+  try {
+    let data, mime, name = file.name || "file";
+    if (file.type === "application/pdf") {
+      if (file.size > 650 * 1024) { toast("That PDF is over 650 KB. Try a screenshot or a smaller file."); return; }
+      data = await readDataUrl(file); mime = "application/pdf";
+    } else if ((file.type || "").startsWith("image/")) {
+      data = await shrinkImage(file); mime = "image/jpeg"; name = name.replace(/\.[^.]+$/, "") + ".jpg";
+    } else { toast("Attach a photo, a screenshot or a PDF"); return; }
+    if (data.length > 950000) { toast("That file is too big to attach"); return; }
+    const fref = doc(collection(db, "trips", S.tripId, "files"));
+    const meta = { id: fref.id, name: name.slice(0, 60), mime, size: data.length };
+    setDoc(fref, { itemId, name: meta.name, mime, size: meta.size, data, createdAt: Date.now(), createdBy: S.email }).catch(fail);
+    updateDoc(doc(db, "trips", S.tripId, "items", itemId), { files: arrayUnion(meta) }).catch(fail);
+    toast("Attached");
+  } catch (e) { console.error(e); toast("Couldn't read that file"); }
+}
+async function viewFile(itemId, fileId) {
+  const item = S.items.find((i) => i.id === itemId);
+  const meta = item && (item.files || []).find((f) => f.id === fileId);
+  if (!meta) return;
+  const sheet = $("#sheet");
+  const close = () => { sheet.innerHTML = ""; };
+  const shell = (inner) => { sheet.innerHTML = `<div class="scrim"><div class="sheet" role="dialog" aria-modal="true" aria-label="${esc(meta.name)}"><h2>${esc(meta.name)}</h2>${inner}</div></div>`; $(".scrim", sheet).onclick = (e) => { if (e.target.classList.contains("scrim")) close(); }; };
+  shell(`<p class="muted">Opening...</p>`);
+  try {
+    const snap = await getDoc(doc(db, "trips", S.tripId, "files", fileId));
+    const d = snap.exists() ? snap.data() : null;
+    if (!d) throw new Error("missing");
+    const isImg = /^data:image\/(jpeg|png|gif|webp);base64,/.test(d.data), isPdf = /^data:application\/pdf;base64,/.test(d.data);
+    if (!isImg && !isPdf) throw new Error("unsupported");
+    let body = "";
+    if (isImg) body = `<img src="${d.data}" alt="${esc(meta.name)}" style="width:100%;border-radius:10px;margin-top:10px">`;
+    else {
+      const blob = await (await fetch(d.data)).blob();
+      body = `<p class="muted small">Opens in your phone's PDF viewer.</p><a class="primary" style="display:block;text-align:center;text-decoration:none;padding:13px" href="${URL.createObjectURL(blob)}" target="_blank" rel="noopener" download="${esc(meta.name)}">Open PDF</a>`;
+    }
+    shell(`${body}<div class="btns"><button class="secondary" type="button" data-close>Close</button>${canEdit() ? '<button class="danger" type="button" data-rmfile>Remove</button>' : ""}</div>`);
+    $("[data-close]", sheet).onclick = close;
+    const rm = $("[data-rmfile]", sheet);
+    if (rm) rm.onclick = () => {
+      if (!confirm("Remove this file?")) return;
+      deleteDoc(doc(db, "trips", S.tripId, "files", fileId)).catch(fail);
+      updateDoc(doc(db, "trips", S.tripId, "items", itemId), { files: arrayRemove(meta) }).catch(fail);
+      close();
+    };
+  } catch {
+    shell(`<p>Couldn't open this file. If you're offline, open it once while you have a connection and it will stay on this device.</p><div class="btns"><button class="secondary" type="button" data-close>Close</button></div>`);
+    $("[data-close]", sheet).onclick = close;
+  }
+}
+
+/* ---------- votes and comments ---------- */
+function toggleVote(id) {
+  const it = S.items.find((i) => i.id === id);
+  if (!it || !canEdit()) return;
+  const mine = it.votes && it.votes[S.user.uid];
+  updateDoc(doc(db, "trips", S.tripId, "items", id), { ["votes." + S.user.uid]: mine ? deleteField() : myName() }).catch(fail);
+}
+let commentItemId = null;
+const commentsFor = (id) => S.comments.filter((c) => c.itemId === id).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+function drawComments() {
+  const box = $("#cm-list");
+  if (!box) return;
+  const list = commentsFor(commentItemId);
+  box.innerHTML = list.length ? list.map((c) => `<div class="card" style="margin:6px 0"><div class="row"><b>${esc(c.name || "Someone")}</b>
+      <span class="muted small">${esc(new Date(c.createdAt || Date.now()).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }))}</span></div>
+      <div class="notes">${esc(c.text)}</div>
+      ${canEdit() && (c.uid === S.user.uid || isOwner()) ? `<div class="actions"><button class="mini" data-delcomment="${esc(c.id)}">Delete</button></div>` : ""}</div>`).join("")
+    : `<p class="muted">No comments yet.</p>`;
+  box.querySelectorAll("[data-delcomment]").forEach((b) => b.onclick = () => deleteDoc(doc(db, "trips", S.tripId, "comments", b.dataset.delcomment)).catch(fail));
+}
+function refreshCommentSheet() { if (commentItemId) drawComments(); }
+function commentSheet(itemId) {
+  const it = S.items.find((i) => i.id === itemId);
+  if (!it) return;
+  commentItemId = itemId;
+  const sheet = $("#sheet");
+  const close = () => { commentItemId = null; sheet.innerHTML = ""; };
+  sheet.innerHTML = `<div class="scrim"><div class="sheet" role="dialog" aria-modal="true" aria-label="Comments on ${esc(it.title)}">
+    <h2>${esc(it.title)}</h2><div id="cm-list"></div>
+    ${canEdit() ? `<form id="cm-form" class="inline" style="margin-top:10px"><input id="cm-in" placeholder="Add a comment" autocomplete="off" maxlength="1000"><button class="primary" type="submit">Send</button></form>` : ""}
+    <div class="btns"><button class="secondary" type="button" data-close>Close</button></div></div></div>`;
+  $(".scrim", sheet).onclick = (e) => { if (e.target.classList.contains("scrim")) close(); };
+  $("[data-close]", sheet).onclick = close;
+  drawComments();
+  const f = $("#cm-form", sheet);
+  if (f) f.onsubmit = (e) => {
+    e.preventDefault();
+    const text = $("#cm-in", sheet).value.trim();
+    if (!text) return;
+    addDoc(collection(db, "trips", S.tripId, "comments"), { itemId, text: text.slice(0, 1000), uid: S.user.uid, name: myName(), createdAt: Date.now() }).catch(fail);
+    $("#cm-in", sheet).value = "";
+  };
 }
 
 
@@ -844,7 +1260,7 @@ function flightTitle(legs) {
   const nums = legs.map((l) => l.flight).filter(Boolean).join(", ");
   return nums || "Flight";
 }
-function flightCard(i, cardOpen) {
+function flightCard(i, cardOpen, edit) {
   const legs = i.legs;
   const end = (airport, date, time, sameDayAs) => [airport, date && date !== sameDayAs ? fmtDate(date) : "", fmtTime(time)].filter(Boolean).join(" ");
   const parts = legs.map((l, n) => {
@@ -857,8 +1273,9 @@ function flightCard(i, cardOpen) {
     <div class="row"><span class="title">${esc(i.title)}</span><span class="chip">Flight${legs.length > 1 ? ` &middot; ${legs.length - 1} layover${legs.length > 2 ? "s" : ""}` : ""}</span></div>
     ${parts}
     ${i.confirmation ? `<div class="meta">Confirmation: <b>${esc(i.confirmation)}</b></div>` : ""}
+    ${costLine(i)}
     ${i.notes ? `<div class="notes">${esc(i.notes)}</div>` : ""}
-    <div class="actions">${i.confirmation ? copyBtn(i.confirmation, "Copy number") : ""}</div></div>`;
+    <div class="actions">${i.confirmation ? copyBtn(i.confirmation, "Copy number") : ""}${fileBar(i, edit)}</div></div>`;
 }
 
 function bookingSheet(item, defaults) {
@@ -868,7 +1285,7 @@ function bookingSheet(item, defaults) {
     kind: base.kind || "Flight",
     legs: hasLegs ? base.legs.map((l) => ({ ...BLANK_LEG, ...l })) : [{ ...BLANK_LEG }],
     layover: hasLegs && base.legs.length > 1,
-    c: { title: base.title || "", date: base.date || "", time: base.time || "", endDate: base.endDate || "", endTime: base.endTime || "", confirmation: base.confirmation || "", phone: base.phone || "", address: base.address || "", notes: base.notes || "" }
+    c: { title: base.title || "", date: base.date || "", time: base.time || "", endDate: base.endDate || "", endTime: base.endTime || "", confirmation: base.confirmation || "", phone: base.phone || "", address: base.address || "", notes: base.notes || "", cost: hasCost(base) ? String(base.cost) : "" }
   };
   if (hasLegs) st.c.title = ""; // a flight's title is generated from its legs, so don't carry it into other booking types
   // A flight saved before structured flights existed: keep its old text in the notes so nothing is lost.
@@ -924,6 +1341,7 @@ function bookingSheet(item, defaults) {
         <p class="muted small" style="margin:10px 0 0">Each flight shows up on the Plan tab on its departure date.</p>
         ${st.layover && st.legs.length < MAX_LEGS ? `<button type="button" class="secondary" data-addleg style="margin-top:12px;width:100%">+ Add another connection</button>` : ""}
         ${cf("confirmation", "Confirmation number")}
+        ${cf("cost", "Cost (optional)", "number", 'step="0.01" min="0" inputmode="decimal"')}
         ${ct("notes", "Notes")}`
       : `
         ${cf("title", "Title", "text", 'required placeholder="Airport parking, Thrifty pickup..."')}
@@ -933,6 +1351,7 @@ function bookingSheet(item, defaults) {
         ${cf("confirmation", "Confirmation number")}
         ${cf("phone", "Phone", "tel")}
         ${cf("address", "Address")}
+        ${cf("cost", "Cost (optional)", "number", 'step="0.01" min="0" inputmode="decimal"')}
         ${ct("notes", "Notes")}`}
       <div class="btns"><button class="primary" type="submit">Save</button>
       <button class="secondary" type="button" data-cancel>Cancel</button>
@@ -940,7 +1359,7 @@ function bookingSheet(item, defaults) {
     const form = $("form", sheet);
     $(".scrim", sheet).onclick = (e) => { if (e.target.classList.contains("scrim")) close(); };
     $("[data-cancel]", sheet).onclick = close;
-    if (item) $("[data-del]", sheet).onclick = () => { if (confirm("Delete this booking?")) { deleteDoc(doc(col(), item.id)).catch(fail); close(); } };
+    if (item) $("[data-del]", sheet).onclick = () => { if (confirm("Delete this booking?")) { removeItem(item); close(); } };
     $("#bk-kind", form).onchange = () => { readDom(); render(); $("#bk-kind", sheet).focus(); };
     const lay = $("#bk-lay", form);
     if (lay) lay.onchange = () => { readDom(); if (st.layover && st.legs.length < 2) st.legs.push(nextLeg()); render(); };
@@ -959,6 +1378,8 @@ function bookingSheet(item, defaults) {
     form.onsubmit = (e) => {
       e.preventDefault();
       readDom();
+      const cost = parseCost(st.c.cost);
+      if (Number.isNaN(cost)) { toast("Cost should be a number"); return; }
       let data;
       if (st.kind === "Flight") {
         const legs = shownLegs().map((l) => ({
@@ -967,11 +1388,11 @@ function bookingSheet(item, defaults) {
           arr: /^[a-z]{3}$/i.test(l.arr) ? l.arr.toUpperCase() : l.arr,
           flight: l.flight.toUpperCase()
         }));
-        data = { kind: "Flight", legs, title: flightTitle(legs), confirmation: st.c.confirmation, notes: st.c.notes, when: "", date: "", time: "", endDate: "", endTime: "", phone: "", address: "" };
+        data = { kind: "Flight", legs, title: flightTitle(legs), confirmation: st.c.confirmation, notes: st.c.notes, cost, when: "", date: "", time: "", endDate: "", endTime: "", phone: "", address: "" };
       } else {
         if (!st.c.title) { toast("Add a title"); return; }
         if (st.c.date && st.c.endDate && st.c.endDate < st.c.date) { toast("The end date is before the start date"); return; }
-        data = { kind: st.kind, legs: [], title: st.c.title, when: "", date: st.c.date, time: st.c.time, endDate: st.c.endDate, endTime: st.c.endTime, confirmation: st.c.confirmation, phone: st.c.phone, address: st.c.address, notes: st.c.notes };
+        data = { kind: st.kind, legs: [], title: st.c.title, when: "", date: st.c.date, time: st.c.time, endDate: st.c.endDate, endTime: st.c.endTime, confirmation: st.c.confirmation, phone: st.c.phone, address: st.c.address, notes: st.c.notes, cost };
       }
       if (item) updateDoc(doc(col(), item.id), { ...data, updatedBy: S.email }).catch(fail);
       else addDoc(col(), { type: "booking", ...data, createdAt: Date.now(), createdBy: S.email }).catch(fail);
@@ -988,10 +1409,10 @@ const IMPORT_PROMPT = `Turn the confirmation emails or booking details I give yo
 {
   "travelHubImport": 1,
   "bookings": [
-    { "kind": "Flight", "legs": [ { "flight": "AA 1391", "dep": "PHL", "depDate": "2027-02-10", "depTime": "22:30", "arr": "PSP", "arrDate": "2027-02-11", "arrTime": "06:15" } ], "confirmation": "ABC123", "notes": "" },
-    { "kind": "Rental car", "title": "Thrifty", "date": "2027-02-11", "time": "08:00", "endDate": "2027-02-14", "endTime": "09:00", "confirmation": "", "phone": "", "address": "", "notes": "" }
+    { "kind": "Flight", "legs": [ { "flight": "AA 1391", "dep": "PHL", "depDate": "2027-02-10", "depTime": "22:30", "arr": "PSP", "arrDate": "2027-02-11", "arrTime": "06:15" } ], "confirmation": "ABC123", "cost": 412.50, "notes": "" },
+    { "kind": "Rental car", "title": "Thrifty", "date": "2027-02-11", "time": "08:00", "endDate": "2027-02-14", "endTime": "09:00", "confirmation": "", "phone": "", "address": "", "cost": 0, "notes": "" }
   ],
-  "stays": [ { "title": "", "address": "", "checkIn": "2027-02-11", "checkInTime": "after 4 PM", "checkOut": "2027-02-14", "checkOutTime": "by 10 AM", "confirmation": "", "phone": "", "notes": "" } ],
+  "stays": [ { "title": "", "address": "", "checkIn": "2027-02-11", "checkInTime": "16:00", "checkOut": "2027-02-14", "checkOutTime": "10:00", "confirmation": "", "phone": "", "cost": 0, "notes": "" } ],
   "plan": [ { "date": "2027-02-12", "time": "09:30", "title": "", "status": "Confirmed", "notes": "" } ],
   "restaurants": [ { "title": "", "cuisine": "", "area": "", "status": "Option", "link": "", "phone": "", "notes": "" } ],
   "ideas": [ { "title": "", "link": "", "notes": "" } ],
@@ -1000,7 +1421,9 @@ const IMPORT_PROMPT = `Turn the confirmation emails or booking details I give yo
 }
 
 Rules:
-- Dates are YYYY-MM-DD and times are 24-hour HH:MM.
+- Dates are YYYY-MM-DD and times are 24-hour HH:MM, including check in and check out times. If a time is only a rough window like "after 4 PM", put it in notes instead.
+- "cost" is the total price as a plain number in US dollars. Leave it out or use 0 if the emails don't say.
+- "packing" items go onto the private packing list of whoever imports them.
 - Flight times are local to each airport. Use one entry in "legs" per flight, so a layover means two legs.
 - "kind" must be one of: Flight, Parking, Rental car, Train or bus, Other.
 - "status" for plan is Confirmed or Maybe. For restaurants it is Option, Booked or Been there.
@@ -1014,6 +1437,7 @@ const validDate = (v) => {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}` === v ? v : "";
 };
 const validTime = (v) => (/^([01]\d|2[0-3]):[0-5]\d$/.test(v || "") ? v : "");
+const validCost = (v) => { const n = Number(v); return isFinite(n) && n > 0 && n <= 1e7 ? Math.round(n * 100) / 100 : ""; };
 const airport = (v) => { v = clip(v, 60); return /^[a-z]{3}$/i.test(v) ? v.toUpperCase() : v; };
 
 function parseImport(text) {
@@ -1052,13 +1476,13 @@ function normalizeImport(data) {
       if (!legs.length) { warnings.push(`Flight ${n + 1} had no flight details, so it was skipped.`); return; }
       const title = flightTitle(legs);
       add("booking", "Flight", title, [legs[0].depDate ? fmtDate(legs[0].depDate) : "No date, so it won't show on the Plan tab", legs[0].depTime && fmtTime(legs[0].depTime), legs.length > 1 ? `${legs.length - 1} layover${legs.length > 2 ? "s" : ""}` : ""].filter(Boolean).join(" · "),
-        { kind, legs, title, confirmation: conf, notes, when: "", date: "", time: "", endDate: "", endTime: "", phone: "", address: "" }, dupeKey("booking", conf, title, legs[0].depDate));
+        { kind, legs, title, confirmation: conf, notes, cost: validCost(b.cost), when: "", date: "", time: "", endDate: "", endTime: "", phone: "", address: "" }, dupeKey("booking", conf, title, legs[0].depDate));
     } else {
       const title = clip(b.title, 200);
       if (!title) { warnings.push(`A ${kind.toLowerCase()} booking had no title, so it was skipped.`); return; }
       const date = validDate(b.date);
       add("booking", kind, title, [date ? fmtDate(date) : "No date, so it won't show on the Plan tab", validTime(b.time) && fmtTime(validTime(b.time))].filter(Boolean).join(" · "),
-        { kind, legs: [], title, when: "", date, time: validTime(b.time), endDate: validDate(b.endDate), endTime: validTime(b.endTime), confirmation: conf, phone: clip(b.phone, 40), address: clip(b.address, 300), notes },
+        { kind, legs: [], title, when: "", date, time: validTime(b.time), endDate: validDate(b.endDate), endTime: validTime(b.endTime), confirmation: conf, phone: clip(b.phone, 40), address: clip(b.address, 300), notes, cost: validCost(b.cost) },
         dupeKey("booking", conf, title, date));
     }
   });
@@ -1066,8 +1490,12 @@ function normalizeImport(data) {
     const title = clip(x && x.title, 200);
     if (!title) { warnings.push("A stay had no name, so it was skipped."); return; }
     const conf = clip(x.confirmation, 80), ci = validDate(x.checkIn), co = validDate(x.checkOut);
+    let stayNotes = clip(x.notes, 2000);
+    const tIn = validTime(x.checkInTime), tOut = validTime(x.checkOutTime);
+    if (x.checkInTime && !tIn) stayNotes = [`Check in: ${clip(x.checkInTime, 60)}`, stayNotes].filter(Boolean).join("\n");
+    if (x.checkOutTime && !tOut) stayNotes = [`Check out: ${clip(x.checkOutTime, 60)}`, stayNotes].filter(Boolean).join("\n");
     add("lodging", "Stay", title, [ci && "In " + fmtDate(ci), co && "Out " + fmtDate(co)].filter(Boolean).join(" · ") || "No dates, so it won't show on the Plan tab",
-      { title, address: clip(x.address, 300), checkIn: ci, checkInTime: clip(x.checkInTime, 60), checkOut: co, checkOutTime: clip(x.checkOutTime, 60), confirmation: conf, phone: clip(x.phone, 40), notes: clip(x.notes, 2000) },
+      { title, address: clip(x.address, 300), checkIn: ci, checkInTime: tIn, checkOut: co, checkOutTime: tOut, confirmation: conf, phone: clip(x.phone, 40), cost: validCost(x.cost), notes: stayNotes },
       dupeKey("lodging", conf, title, ci));
   });
   list("plan").forEach((x) => {
@@ -1105,8 +1533,9 @@ function normalizeImport(data) {
     if (i.type === "booking") have.add(dupeKey("booking", i.confirmation, i.title, Array.isArray(i.legs) && i.legs.length ? i.legs[0].depDate : i.date));
     if (i.type === "lodging") have.add(dupeKey("lodging", i.confirmation, i.title, i.checkIn));
     if (i.type === "plan") have.add("plan|" + (i.title || "").toLowerCase() + "|" + (i.date || ""));
-    if (["restaurant", "idea", "packing", "note"].includes(i.type)) have.add(i.type + "|" + (i.title || "").toLowerCase());
+    if (["restaurant", "idea", "note"].includes(i.type)) have.add(i.type + "|" + (i.title || "").toLowerCase());
   });
+  S.packing.forEach((i) => have.add("packing|" + (i.title || "").toLowerCase()));
   rows.forEach((r) => { r.dupe = !!r.dupeKey && have.has(r.dupeKey); });
   return { rows, warnings };
 }
@@ -1158,7 +1587,10 @@ function importSheet() {
       const chosen = boxes().filter((b) => b.checked).map((b) => n.rows[+b.dataset.imp]);
       if (!chosen.length) return;
       const batch = writeBatch(db), now = Date.now();
-      chosen.forEach((r, i) => batch.set(doc(collection(db, "trips", S.tripId, "items")), { ...r.fields, createdAt: now + i, createdBy: S.email }));
+      chosen.forEach((r, i) => {
+        if (r.type === "packing") batch.set(doc(collection(db, "trips", S.tripId, "packing")), { title: r.fields.title, done: false, uid: S.user.uid, createdAt: now + i });
+        else batch.set(doc(collection(db, "trips", S.tripId, "items")), { ...r.fields, createdAt: now + i, createdBy: S.email });
+      });
       batch.commit().catch(fail);
       close();
       toast(`Added ${chosen.length} item${chosen.length > 1 ? "s" : ""}`);
@@ -1184,8 +1616,18 @@ document.addEventListener("click", (e) => {
       { heading: "Move to a day", afterSave: () => deleteDoc(doc(col(), it.id)).catch(fail) });
     return;
   }
-  const rm = e.target.closest("[data-remove]");
-  if (rm && canEdit()) { deleteDoc(doc(col(), rm.dataset.remove)).catch(fail); return; }
+  const pr = e.target.closest("[data-premove]");
+  if (pr && canEdit()) { deleteDoc(doc(db, "trips", S.tripId, "packing", pr.dataset.premove)).catch(fail); return; }
+  const at = e.target.closest("[data-attach]");
+  if (at) { pickFile(at.dataset.attach); return; }
+  const fl = e.target.closest("[data-file]");
+  if (fl) { const [iid, fid] = fl.dataset.file.split("|"); viewFile(iid, fid); return; }
+  const vt = e.target.closest("[data-vote]");
+  if (vt) { toggleVote(vt.dataset.vote); return; }
+  const cm = e.target.closest("[data-comments]");
+  if (cm) { commentSheet(cm.dataset.comments); return; }
+  const td = e.target.closest("[data-edit-todo]");
+  if (td && canEdit()) { const it = S.items.find((i) => i.id === td.dataset.editTodo); if (it) itemSheet("todo", it, {}); return; }
   const ad = e.target.closest("[data-addday]");
   if (ad && canEdit()) { itemSheet("plan", null, { date: ad.dataset.addday, status: "Confirmed" }); return; }
   const card = e.target.closest(".card[data-id]");
@@ -1195,9 +1637,11 @@ document.addEventListener("click", (e) => {
   }
 });
 document.addEventListener("keydown", (e) => {
-  if ((e.key === "Enter" || e.key === " ") && e.target.matches(".card[data-id][role=button]")) { e.preventDefault(); e.target.click(); }
+  if ((e.key === "Enter" || e.key === " ") && e.target.matches(".card[data-id][role=button], [data-edit-todo][role=button]")) { e.preventDefault(); e.target.click(); }
 });
 document.addEventListener("change", (e) => {
   const ch = e.target.closest("[data-check]");
   if (ch && canEdit()) updateDoc(doc(db, "trips", S.tripId, "items", ch.dataset.check), { done: ch.checked }).catch(fail);
+  const pc = e.target.closest("[data-pcheck]");
+  if (pc && canEdit()) updateDoc(doc(db, "trips", S.tripId, "packing", pc.dataset.pcheck), { done: pc.checked }).catch(fail);
 });
