@@ -255,14 +255,17 @@ const SCHEMAS = {
   ] },
   plan: { name: "plan item", fields: [
     { k: "date", label: "Day", t: "date", req: 1 },
-    { k: "time", label: "Time (optional)", t: "time" },
+    { k: "time", label: "Start time (optional)", t: "time" },
+    { k: "endTime", label: "End time (optional)", t: "time" },
     { k: "title", label: "What", t: "text", req: 1, ph: "Hike, drive, dinner..." },
+    { k: "address", label: "Address (opens in Google Maps)", t: "text", ph: "Street, town" },
     { k: "status", label: "Status", t: "select", opts: ["Confirmed", "Maybe"] },
     { k: "cost", label: "Cost (optional)", t: "number" },
     { k: "notes", label: "Notes", t: "textarea" }
   ] },
   idea: { name: "idea", fields: [
     { k: "title", label: "Idea", t: "text", req: 1 },
+    { k: "address", label: "Address (opens in Google Maps)", t: "text", ph: "Street, town" },
     { k: "link", label: "Link", t: "url" },
     { k: "notes", label: "Notes", t: "textarea" }
   ] },
@@ -270,6 +273,7 @@ const SCHEMAS = {
     { k: "title", label: "Name", t: "text", req: 1 },
     { k: "cuisine", label: "Kind of food", t: "text" },
     { k: "area", label: "Where", t: "text", ph: "Town or neighborhood" },
+    { k: "address", label: "Address (opens in Google Maps)", t: "text", ph: "Street, town" },
     { k: "status", label: "Status", t: "select", opts: ["Option", "Booked", "Been there"] },
     { k: "link", label: "Link", t: "url" },
     { k: "phone", label: "Phone", t: "tel" },
@@ -652,14 +656,16 @@ function renderList() {
     html = items.sort((a, b) => (rank[a.status] ?? 1) - (rank[b.status] ?? 1) || nv(b) - nv(a) || (a.createdAt || 0) - (b.createdAt || 0)).map((i) => `${cardOpen(i)}
       <div class="row"><span class="title">${esc(i.title)}</span><span class="chip ${i.status === "Been there" ? "muted" : ""}">${esc(i.status || "Option")}</span></div>
       <div class="meta">${esc([i.cuisine, i.area].filter(Boolean).join(" · "))}</div>
+      ${i.address ? addrLink(i.address) : ""}
       ${costLine(i)}
       ${i.notes ? `<div class="notes">${esc(i.notes)}</div>` : ""}
       ${voterLine(i)}
-      ${act(safeUrl(i.link) ? link(safeUrl(i.link), "Website", 1) : "", i.phone ? link(telHref(i.phone), "Call") : "", i.area || i.title ? link(mapsUrl(i.title + " " + (i.area || "")), "Map", 1) : "", voteBar(i, edit), fileBar(i, edit))}</div>`).join("");
+      ${act(safeUrl(i.link) ? link(safeUrl(i.link), "Website", 1) : "", i.phone ? link(telHref(i.phone), "Call") : "", i.address || i.area || i.title ? link(mapsUrl(i.address || i.title + " " + (i.area || "")), "Map", 1) : "", voteBar(i, edit), fileBar(i, edit))}</div>`).join("");
   } else if (tab.type === "idea") {
     const nv = (i) => Object.keys(i.votes || {}).length;
     html = items.sort((a, b) => nv(b) - nv(a) || (a.createdAt || 0) - (b.createdAt || 0)).map((i) => `${cardOpen(i)}
       <div class="row"><span class="title">${esc(i.title)}</span></div>
+      ${i.address ? addrLink(i.address) : ""}
       ${i.notes ? `<div class="notes">${esc(i.notes)}</div>` : ""}
       ${voterLine(i)}
       ${act(safeUrl(i.link) ? link(safeUrl(i.link), "Open link", 1) : "", edit ? `<button class="mini" data-move="${i.id}">Move to a day</button>` : "", voteBar(i, edit))}</div>`).join("");
@@ -702,7 +708,7 @@ const mkEv = (uid, title, date, time, o = {}) => ({
   uid, title, date, time: time || "", endDate: o.endDate || "", endTime: o.endTime || "",
   location: o.location || "", details: joinLines(o.details, "Trip: " + (S.trip ? S.trip.title : ""))
 });
-const planEvent = (i) => mkEv(i.id, (i.status === "Maybe" ? "Maybe: " : "") + i.title, i.date, i.time, { details: i.notes });
+const planEvent = (i) => mkEv(i.id, (i.status === "Maybe" ? "Maybe: " : "") + i.title, i.date, i.time, { details: i.notes, location: i.address, endDate: i.endTime ? i.date : "", endTime: i.endTime });
 
 // Times are "floating" (no time zone), so they land at the same clock time in the calendar's own zone.
 function evRange(ev) {
@@ -832,8 +838,9 @@ function planByDate(items, cardOpen, edit) {
   const put = (d, entry) => { if (!byDate.has(d)) byDate.set(d, []); byDate.get(d).push(entry); };
   items.forEach((i) => put(i.date || "", {
     sort: i.time || "23:50", created: i.createdAt || 0,
-    html: `${cardOpen(i)}<div class="row"><span><span class="time">${esc(fmtTime(i.time) || "Anytime")}</span> <span class="title">${esc(i.title)}</span></span>
+    html: `${cardOpen(i)}<div class="row"><span><span class="time">${esc(i.time ? fmtTime(i.time) + (i.endTime ? " to " + fmtTime(i.endTime) : "") : "Anytime")}</span> <span class="title">${esc(i.title)}</span></span>
       ${i.status === "Maybe" ? '<span class="chip maybe">Maybe</span>' : ""}</div>
+      ${i.address ? addrLink(i.address) : ""}
       ${costLine(i)}
       ${i.notes ? `<div class="notes">${esc(i.notes)}</div>` : ""}
       ${i.date ? `<div class="actions">${gcalBtn(planEvent(i))}</div>` : ""}</div>`
@@ -1086,6 +1093,8 @@ function itemSheet(type, item, defaults, opts = {}) {
     fields,
     values,
     onSave: (v) => {
+      if (type === "plan" && v.time && v.endTime && v.endTime <= v.time) { toast("The end time is before the start time"); return false; }
+      if (type === "plan" && v.endTime && !v.time) { toast("Add a start time too, or clear the end time"); return false; }
       if (type === "lodging" && v.checkIn && v.checkOut && v.checkOut < v.checkIn) { toast("Check out is before check in"); return false; }
       if (type === "idea" || type === "restaurant") { if (v.link && !safeUrl(v.link)) { toast("That link doesn't look right"); return false; } if (v.link) v.link = safeUrl(v.link); }
       if ("cost" in v) { v.cost = parseCost(v.cost); if (Number.isNaN(v.cost)) { toast("Cost should be a number"); return false; } }
@@ -1413,8 +1422,8 @@ const IMPORT_PROMPT = `Turn the confirmation emails or booking details I give yo
     { "kind": "Rental car", "title": "Thrifty", "date": "2027-02-11", "time": "08:00", "endDate": "2027-02-14", "endTime": "09:00", "confirmation": "", "phone": "", "address": "", "cost": 0, "notes": "" }
   ],
   "stays": [ { "title": "", "address": "", "checkIn": "2027-02-11", "checkInTime": "16:00", "checkOut": "2027-02-14", "checkOutTime": "10:00", "confirmation": "", "phone": "", "cost": 0, "notes": "" } ],
-  "plan": [ { "date": "2027-02-12", "time": "09:30", "title": "", "status": "Confirmed", "notes": "" } ],
-  "restaurants": [ { "title": "", "cuisine": "", "area": "", "status": "Option", "link": "", "phone": "", "notes": "" } ],
+  "plan": [ { "date": "2027-02-12", "time": "09:30", "endTime": "11:00", "title": "", "address": "", "status": "Confirmed", "notes": "" } ],
+  "restaurants": [ { "title": "", "cuisine": "", "area": "", "address": "", "status": "Option", "link": "", "phone": "", "notes": "" } ],
   "ideas": [ { "title": "", "link": "", "notes": "" } ],
   "packing": [ "Hiking boots" ],
   "notes": [ { "title": "", "body": "" } ]
@@ -1501,15 +1510,15 @@ function normalizeImport(data) {
   list("plan").forEach((x) => {
     const title = clip(x && x.title, 200), date = validDate(x && x.date);
     if (!title || !date) { warnings.push(`A plan item${title ? ` ("${title}")` : ""} needs a title and a valid date, so it was skipped.`); return; }
-    const time = validTime(x.time);
-    add("plan", "Plan", title, fmtDate(date) + (time ? " · " + fmtTime(time) : ""),
-      { title, date, time, status: x.status === "Maybe" ? "Maybe" : "Confirmed", notes: clip(x.notes, 2000) }, "plan|" + title.toLowerCase() + "|" + date);
+    const time = validTime(x.time), endTime = time && validTime(x.endTime) > time ? validTime(x.endTime) : "";
+    add("plan", "Plan", title, fmtDate(date) + (time ? " · " + fmtTime(time) + (endTime ? " to " + fmtTime(endTime) : "") : ""),
+      { title, date, time, endTime, address: clip(x.address, 300), status: x.status === "Maybe" ? "Maybe" : "Confirmed", notes: clip(x.notes, 2000) }, "plan|" + title.toLowerCase() + "|" + date);
   });
   list("restaurants").forEach((x) => {
     const title = clip(x && x.title, 200);
     if (!title) { warnings.push("A restaurant had no name, so it was skipped."); return; }
     add("restaurant", "Food", title, [clip(x.cuisine, 60), clip(x.area, 80)].filter(Boolean).join(" · "),
-      { title, cuisine: clip(x.cuisine, 60), area: clip(x.area, 80), status: ["Option", "Booked", "Been there"].includes(x.status) ? x.status : "Option", link: safeUrl(x.link), phone: clip(x.phone, 40), notes: clip(x.notes, 2000) },
+      { title, cuisine: clip(x.cuisine, 60), area: clip(x.area, 80), address: clip(x.address, 300), status: ["Option", "Booked", "Been there"].includes(x.status) ? x.status : "Option", link: safeUrl(x.link), phone: clip(x.phone, 40), notes: clip(x.notes, 2000) },
       "restaurant|" + title.toLowerCase());
   });
   list("ideas").forEach((x) => {
@@ -1612,7 +1621,7 @@ document.addEventListener("click", (e) => {
     const it = S.items.find((i) => i.id === mv.dataset.move);
     if (!it) return;
     const notes = [it.notes, it.link].filter(Boolean).join("\n");
-    itemSheet("plan", null, { date: S.trip.startDate || "", status: "Maybe", title: it.title, notes },
+    itemSheet("plan", null, { date: S.trip.startDate || "", status: "Maybe", title: it.title, address: it.address || "", notes },
       { heading: "Move to a day", afterSave: () => deleteDoc(doc(col(), it.id)).catch(fail) });
     return;
   }

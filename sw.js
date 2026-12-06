@@ -4,7 +4,7 @@
 // Our own files (html, js, css) are fetched from the network first so an update on GitHub shows up
 // right away. The saved copy is only used when you're offline. The Firebase SDK files rarely change,
 // so those come from the saved copy first.
-const CACHE = "travel-hub-v9";
+const CACHE = "travel-hub-v10";
 const SHELL = [
   "./",
   "./index.html",
